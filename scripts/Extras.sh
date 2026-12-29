@@ -59,11 +59,13 @@ if [[ "$arch" = "x86_64" ]]; then
     HDL_DUMP="${HELPER_DIR}/HDL Dump.elf"
     PFS_FUSE="${HELPER_DIR}/PFS Fuse.elf"
     PFS_SHELL="${HELPER_DIR}/PFS Shell.elf"
+    SQLITE="${HELPER_DIR}/sqlite"
 elif [[ "$arch" = "aarch64" ]]; then
     # ARM64
     HDL_DUMP="${HELPER_DIR}/aarch64/HDL Dump.elf"
     PFS_FUSE="${HELPER_DIR}/aarch64/PFS Fuse.elf"
     PFS_SHELL="${HELPER_DIR}/aarch64/PFS Shell.elf"
+    SQLITE="${HELPER_DIR}/aarch64/sqlite"
 fi
 
 LANG_FILE="$1"
@@ -248,6 +250,7 @@ display_menu() {
     printf "%*s%s\n\n" "$padding" "3) " "${UI_TEXT[EXTRAS_MENU_OPTION_3]}"
     printf "%*s%s\n\n" "$padding" "4) " "${UI_TEXT[EXTRAS_MENU_OPTION_4]}"
     printf "%*s%s\n\n" "$padding" "5) " "${UI_TEXT[EXTRAS_MENU_OPTION_5]}"
+    printf "%*s%s\n\n" "$padding" "6) " "${UI_TEXT[EXTRAS_MENU_OPTION_6]:-Disc Titles & Cover Art}"
     printf "%*s%s\n\n" "$padding" "b) " "${UI_TEXT[MENU_BACK]}"
     printf "%*s%s " "$((padding - 3))" "" "${UI_TEXT[MENU_PROMPT]}"
 }
@@ -508,7 +511,9 @@ mount_pfs() {
     for PARTITION_NAME in "${APA_PARTITIONS[@]}"; do
         MOUNT_POINT="${STORAGE_DIR}/$PARTITION_NAME/"
         mkdir -p "$MOUNT_POINT"
+        # -s: PFS Fuse can damage files when it handles several requests at once
         if ! sudo "${PFS_FUSE}" \
+            -s \
             -o allow_other \
             --partition="$PARTITION_NAME" \
             "${DEVICE}" \
@@ -1742,6 +1747,178 @@ option_five() {
     read -n 1 -s -r -p "$text" </dev/tty
 }
 
+# Show the matching cover and title in the Game Collection when a physical disc is inserted
+option_six() {
+    local patcher="${HELPER_DIR}/patch-disc-art.py"
+    local work="${SCRIPTS_DIR}/tmp/disc-art"
+    local cache="${ICONS_DIR}/disc-art"
+    local backup="${TOOLKIT_PATH}/logs/disc-art-backup/game.amx"
+    local game_amx="${STORAGE_DIR}/__linux.4/bn/script/game/game.amx"
+    local art_dir="${STORAGE_DIR}/__contents/disc_art"
+    local old_art_dir="${STORAGE_DIR}/__linux.4/bn/data/tex/disc_art"
+    local title_db="${STORAGE_DIR}/__linux.7/database/sqlite/disc_titles.db"
+    local choice state answer status
+    local covers_args=("$art_dir" "${work}/titles.sql" --cache "$cache" --assets "$ASSETS_DIR")
+    [ "$LANG_FILE" = "jpn" ] && covers_args+=(--japanese)
+
+    while :; do
+        EXTRAS_SPLASH
+        center_title "${UI_TEXT[EXTRAS_MENU_OPTION_6]:-Disc Titles & Cover Art}"
+        cat << "EOF"
+
+  Shows the game's title and cover when a PS1 or PS2 disc is inserted in the PSBBN
+  Game Collection. Covers are stored with your photos and movies and need about 800 MB,
+  or about 400 MB with reduced colors. Covers already on the drive are not copied again.
+
+      1) Install or update
+      2) Remove
+      b) Back
+
+EOF
+        read -rp "      Select an option: " choice
+        case "$choice" in
+            1|2)
+                break
+                ;;
+            b|B)
+                return 0
+                ;;
+            *)
+                echo
+                echo -n "      ${UI_TEXT[MENU_INVALID]}"
+                sleep 2
+                ;;
+        esac
+    done
+
+    if [ "$OS" != "PSBBN" ]; then
+        error_msg "Disc titles and cover art require PSBBN."
+        return 1
+    fi
+
+    LINUX_PARTITIONS=("__linux.4" "__linux.7")
+    APA_PARTITIONS=("__contents")
+
+    clean_up && mapper_probe || return 1
+    mount_cfs || return 1
+    mount_pfs || return 1
+
+    mkdir -p "$work" "$(dirname "$backup")" && \
+    sudo cat "$game_amx" > "${work}/current.amx" && \
+    state=$(python3 "$patcher" status "${work}/current.amx") || {
+        echo "[X] Error: Failed to read game.amx." >> "${LOG_FILE}"
+        error_msg "Failed to read the PSBBN menu script."
+        clean_up
+        return 1
+    }
+    echo "Disc art: game.amx is $state" >> "${LOG_FILE}"
+
+    if [ "$choice" = "1" ]; then
+        if [ "$state" = "unknown" ]; then
+            error_msg "This version of PSBBN is not supported. Nothing was changed." "Disc titles and cover art require PSBBN Definitive Patch v5.1.2."
+            clean_up
+            return 1
+        fi
+
+        # An earlier version of the patch is replaced using the backup it made
+        if [ "$state" = "outdated" ] && [ "$(python3 "$patcher" status "$backup" 2>/dev/null)" != "original" ]; then
+            error_msg "The backup of the original menu script is missing. Nothing was changed." "$backup"
+            clean_up
+            return 1
+        fi
+
+        echo
+        python3 "${HELPER_DIR}/disc-art-covers.py" "${covers_args[@]}" 2>>"${LOG_FILE}"
+        status=$?
+        if [ "$status" -eq 3 ]; then
+            echo
+            read -rp "  Not enough space for full quality. Install covers with reduced colors? (y/n): " answer
+            if [[ "$answer" =~ ^[Yy]$ ]]; then
+                python3 "${HELPER_DIR}/disc-art-covers.py" "${covers_args[@]}" --reduced 2>>"${LOG_FILE}"
+                status=$?
+            fi
+        fi
+        if [ "$status" -ne 0 ]; then
+            echo "[X] Error: Failed to install covers ($status)." >> "${LOG_FILE}"
+            if [ "$status" -eq 3 ]; then
+                error_msg "There is not enough space on the __contents partition." "The menu script was not changed."
+            else
+                error_msg "Failed to install the covers. The menu script was not changed." "Install again to continue where it stopped. See: $LOG_FILE"
+            fi
+            clean_up
+            return 1
+        fi
+
+        if ! "${SQLITE}" "${work}/disc_titles.db" < "${work}/titles.sql" >> "${LOG_FILE}" 2>&1 || \
+            [ -z "$("${SQLITE}" "${work}/disc_titles.db" "select title from disc_titles where id='SLUS_203.12'")" ]; then
+            echo "[X] Error: Failed to create disc_titles.db." >> "${LOG_FILE}"
+            error_msg "Failed to create the title database. The menu script was not changed."
+            clean_up
+            return 1
+        fi
+
+        if ! sudo cp -f "${work}/disc_titles.db" "$title_db" || ! sudo chmod 644 "$title_db"; then
+            echo "[X] Error: Failed to copy disc_titles.db." >> "${LOG_FILE}"
+            sudo rm -f "$title_db"
+            error_msg "Failed to copy the title database to the PS2 drive. The menu script was not changed."
+            clean_up
+            return 1
+        fi
+
+        if [ "$state" != "patched" ]; then
+            if [ "$state" = "original" ]; then
+                cp "${work}/current.amx" "$backup" && cmp -s "${work}/current.amx" "$backup"
+            fi && \
+            python3 "$patcher" patch "$backup" "${work}/new.amx" 2>>"${LOG_FILE}" || {
+                echo "[X] Error: Failed to back up or patch game.amx." >> "${LOG_FILE}"
+                error_msg "Failed to prepare the menu script. The one on the PS2 drive was not changed."
+                clean_up
+                return 1
+            }
+        fi
+    elif [ "$state" = "patched" ] || [ "$state" = "outdated" ]; then
+        if [ "$(python3 "$patcher" status "$backup" 2>/dev/null)" != "original" ]; then
+            error_msg "The backup of the original menu script is missing:" "$backup"
+            clean_up
+            return 1
+        fi
+        cp "$backup" "${work}/new.amx"
+    fi
+
+    # Overwrite in place to keep the file's owner and permissions
+    if [ -f "${work}/new.amx" ]; then
+        if ! sudo cp -f "${work}/new.amx" "$game_amx" || ! sync || ! sudo cmp -s "${work}/new.amx" "$game_amx"; then
+            echo "[X] Error: Failed to write game.amx. Restoring." >> "${LOG_FILE}"
+            sudo cp -f "${work}/current.amx" "$game_amx"
+            error_msg "Failed to update the menu script." "A copy of the original is in: $backup"
+            clean_up
+            return 1
+        fi
+    fi
+
+    # The first version kept its covers here
+    sudo rm -rf "$old_art_dir"
+    if [ "$choice" = "2" ]; then
+        sudo rm -rf "$art_dir"
+        sudo rm -f "$title_db"
+    fi
+
+    clean_up || return 1
+
+    # The covers are on the PS2 drive now
+    rm -rf "$cache"
+
+    echo
+    if [ "$choice" = "2" ]; then
+        echo "[✓] Disc titles and cover art removed." | tee -a "${LOG_FILE}"
+    else
+        echo "[✓] Disc titles and cover art installed." | tee -a "${LOG_FILE}"
+    fi
+    echo
+    center_text "${UI_TEXT[CONTINUE]}"
+    read -n 1 -s -r -p "$text" </dev/tty
+}
+
 clear
 trap 'echo; exit 130' INT
 trap exit_script EXIT
@@ -1786,6 +1963,7 @@ while true; do
         EXTRAS_MENU_OPTION_3
         EXTRAS_MENU_OPTION_4
         EXTRAS_MENU_OPTION_5
+        EXTRAS_MENU_OPTION_6
     )
     center_menu
     display_menu
@@ -1806,6 +1984,9 @@ while true; do
             ;;
         5)
             option_five
+            ;;
+        6)
+            option_six
             ;;
         b|B)
             break

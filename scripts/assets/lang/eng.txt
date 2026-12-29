@@ -204,6 +204,7 @@ EXTRAS_MENU_OPTION_2=Reassign Cross and Circle Buttons
 EXTRAS_MENU_OPTION_3=Change Language
 EXTRAS_MENU_OPTION_4=Change Screen Settings
 EXTRAS_MENU_OPTION_5=Clear Art & Icon Cache
+EXTRAS_MENU_OPTION_6=Disc Titles & Cover Art
 GAME_INSTALLER_1=Would you like to change the location of the local games folder?
 GAME_INSTALLER_2=Enter new path for games folder:
 GAME_INSTALLER_3=Invalid path. Please try again.
